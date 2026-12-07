@@ -42,12 +42,31 @@ interface StepTemplate {
   Properties?: Record<string, unknown>;
 }
 
+export interface ExtractionResult {
+  scripts: ExtractedScript[];
+  /** JSON syntax error in the base ("before") version, if any. */
+  beforeError: string | null;
+  /** JSON syntax error in the head ("after") version, if any. */
+  afterError: string | null;
+}
+
 export function extractScripts(
   beforeJson: string | null,
   afterJson: string | null,
+): ExtractionResult {
+  const beforeResult = parseJson<StepTemplate>(beforeJson);
+  const afterResult = parseJson<StepTemplate>(afterJson);
+  return {
+    scripts: collectScripts(beforeResult.value, afterResult.value),
+    beforeError: beforeResult.error,
+    afterError: afterResult.error,
+  };
+}
+
+function collectScripts(
+  before: StepTemplate | null,
+  after: StepTemplate | null,
 ): ExtractedScript[] {
-  const before = safeParse<StepTemplate>(beforeJson);
-  const after = safeParse<StepTemplate>(afterJson);
   if (!before?.Properties && !after?.Properties) return [];
 
   const results: ExtractedScript[] = [];
@@ -100,13 +119,70 @@ function readString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function safeParse<T>(text: string | null): T | null {
-  if (!text) return null;
+function parseJson<T>(text: string | null): { value: T | null; error: string | null } {
+  if (!text) return { value: null, error: null };
   try {
-    return JSON.parse(text) as T;
-  } catch {
-    return null;
+    return { value: JSON.parse(text) as T, error: null };
+  } catch (err) {
+    return { value: null, error: describeJsonError(err, text) };
   }
+}
+
+/**
+ * Turns a JSON.parse error into a message that points at the mistake.
+ *
+ * Browsers word these errors differently: Chrome reports
+ * "... at position N (line L column C)", Firefox "... at line L column C",
+ * Safari often gives no location at all.
+ *
+ * The parser reports where it gave up, which isn't always where the mistake
+ * is. A missing comma is reported at the start of the *next* property, often
+ * on the following line. In that case, point at the end of the previous
+ * value, which is where the comma belongs.
+ */
+function describeJsonError(err: unknown, text: string): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const position = errorPosition(message, text);
+  if (position === null) return message;
+
+  // Strip any location the browser already added, so it isn't shown twice.
+  const reason = message
+    .replace(/^JSON\.parse:\s*/i, "")
+    .replace(/\s+(in JSON\s+)?at position \d+.*$/i, "")
+    .replace(/\s+(in \w+\s+)?at line \d+ column \d+.*$/i, "");
+
+  if (/expected ',' or/i.test(message)) {
+    let end = position;
+    while (end > 0 && /\s/.test(text[end - 1])) end--;
+    const at = lineAndColumn(text, end);
+    const where = text.slice(end, position).includes("\n")
+      ? `at the end of line ${at.line}`
+      : `at line ${at.line} column ${at.column}`;
+    return `${reason}. Is a ',' missing ${where}?`;
+  }
+
+  const at = lineAndColumn(text, position);
+  return `${reason} (line ${at.line} column ${at.column})`;
+}
+
+/** The 0-based character offset the browser reported, if it reported one. */
+function errorPosition(message: string, text: string): number | null {
+  const pos = /position (\d+)/i.exec(message);
+  if (pos) return Number(pos[1]);
+  const lc = /line (\d+) column (\d+)/i.exec(message);
+  if (!lc) return null;
+  const lines = text.split("\n");
+  const line = Number(lc[1]);
+  if (line < 1 || line > lines.length) return null;
+  let offset = 0;
+  for (let i = 0; i < line - 1; i++) offset += lines[i].length + 1;
+  return offset + Number(lc[2]) - 1;
+}
+
+/** 1-based line and column of a 0-based character offset. */
+function lineAndColumn(text: string, position: number): { line: number; column: number } {
+  const preceding = text.slice(0, position).split("\n");
+  return { line: preceding.length, column: preceding[preceding.length - 1].length + 1 };
 }
 
 function detectMainScriptLanguage(

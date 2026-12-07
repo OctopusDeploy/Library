@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { DiffEditor } from "@monaco-editor/react";
 import { AlertIcon, FileCodeIcon, FileDiffIcon } from "@primer/octicons-react";
-import { extractScripts, type ExtractedScript } from "../lib/extractScript";
+import { extractScripts, type ExtractionResult } from "../lib/extractScript";
+import SafeDiffEditor from "./SafeDiffEditor";
 import { isBinaryFilename, languageFromFilename } from "../lib/languageDetect";
 import { fetchFileContent } from "../api/github";
 import type { PullRequestFile } from "../api/types";
@@ -18,6 +18,8 @@ const MONACO_OPTIONS = {
 } as const;
 
 const EDITOR_HEIGHT = "600px";
+
+const NO_EXTRACTION: ExtractionResult = { scripts: [], beforeError: null, afterError: null };
 
 interface Props {
   file: PullRequestFile;
@@ -76,10 +78,11 @@ export default function FilePanel({ file, baseRef, headRef }: Props) {
     };
   }, [file.filename, file.previous_filename, file.status, baseRef, headRef, isBinary]);
 
-  const scripts: ExtractedScript[] =
+  const extraction: ExtractionResult =
     content && file.filename.toLowerCase().endsWith(".json")
       ? extractScripts(content.before, content.after)
-      : [];
+      : NO_EXTRACTION;
+  const { scripts, beforeError, afterError } = extraction;
 
   return (
     <section className="file-panel">
@@ -123,6 +126,13 @@ export default function FilePanel({ file, baseRef, headRef }: Props) {
         ))}
       </nav>
 
+      {(beforeError || afterError) && (
+        <div className="file-panel-json-errors" role="alert">
+          {beforeError && <JsonErrorLine version="base" message={beforeError} />}
+          {afterError && <JsonErrorLine version="head" message={afterError} />}
+        </div>
+      )}
+
       <div className="file-panel-body">
         <PanelBody
           file={file}
@@ -130,7 +140,7 @@ export default function FilePanel({ file, baseRef, headRef }: Props) {
           content={content}
           loadError={loadError}
           activeTab={activeTab}
-          scripts={scripts}
+          extraction={extraction}
         />
       </div>
     </section>
@@ -143,10 +153,11 @@ interface PanelBodyProps {
   content: Content | null;
   loadError: Error | null;
   activeTab: number;
-  scripts: ExtractedScript[];
+  extraction: ExtractionResult;
 }
 
-function PanelBody({ file, isBinary, content, loadError, activeTab, scripts }: PanelBodyProps) {
+function PanelBody({ file, isBinary, content, loadError, activeTab, extraction }: PanelBodyProps) {
+  const { scripts, beforeError, afterError } = extraction;
   if (loadError) {
     return (
       <div className="file-panel-status file-panel-status-error">
@@ -170,11 +181,9 @@ function PanelBody({ file, isBinary, content, loadError, activeTab, scripts }: P
 
   if (activeTab === 0) {
     return (
-      <DiffEditor
+      <SafeDiffEditor
         // Stable key per file revision. Forces a clean unmount/remount when
-        // the PR changes, avoiding @monaco-editor/react's known
-        // "TextModel got disposed before DiffEditorWidget model got reset"
-        // race during rapid prop updates.
+        // the PR changes.
         key={`${file.sha}|${file.filename}|file`}
         height={EDITOR_HEIGHT}
         original={content.before ?? ""}
@@ -191,8 +200,23 @@ function PanelBody({ file, isBinary, content, loadError, activeTab, scripts }: P
     // Defensive — shouldn't happen because activeTab resets to 0 on file change.
     return <div className="file-panel-status">Tab not available.</div>;
   }
+  // If one side failed to parse, its script reads as null. Showing the diff
+  // would make the script look added or removed, so show the error instead.
+  const unparsedSide =
+    script.after === null && afterError ? "head" : script.before === null && beforeError ? "base" : null;
+  if (unparsedSide) {
+    return (
+      <div className="file-panel-status file-panel-status-error">
+        <AlertIcon size={16} />
+        <span>
+          The script can't be shown because the {unparsedSide} version of this file isn't valid
+          JSON. Check the File diff tab.
+        </span>
+      </div>
+    );
+  }
   return (
-    <DiffEditor
+    <SafeDiffEditor
       key={`${file.sha}|${file.filename}|${script.key}`}
       height={EDITOR_HEIGHT}
       original={(script.before ?? "").replace(/\r\n/g, "\n")}
@@ -201,6 +225,17 @@ function PanelBody({ file, isBinary, content, loadError, activeTab, scripts }: P
       theme="vs-dark"
       options={MONACO_OPTIONS}
     />
+  );
+}
+
+function JsonErrorLine({ version, message }: { version: "base" | "head"; message: string }) {
+  return (
+    <div className="file-panel-json-error">
+      <AlertIcon size={16} />
+      <span>
+        Invalid JSON in the {version} version: <code>{message}</code>
+      </span>
+    </div>
   );
 }
 
