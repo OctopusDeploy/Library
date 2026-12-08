@@ -3,9 +3,9 @@
   "Name": "Windows - Create Event Source",
   "Description": "Establishes the specified source name as a valid event source for writing entries to a log on the local computer. \n\nThis method can also create a new custom log on the local computer.",
   "ActionType": "Octopus.Script",
-  "Version": 5,
+  "Version": 6,
   "Properties": {
-    "Octopus.Action.Script.ScriptBody": "$sourceName = $OctopusParameters[\"EventSourceName\"]\r\n$logName = $OctopusParameters[\"EventLogName\"]\r\n\r\n$sourceExists = [System.Diagnostics.EventLog]::SourceExists($sourceName)\r\nif($sourceExists) {\r\n\tWrite-Output \"Event source $sourceName already exist.\"\r\n\treturn\r\n}\r\n\r\n[System.Diagnostics.EventLog]::CreateEventSource($sourceName, $logName)",
+    "Octopus.Action.Script.ScriptBody": "$sourceName = $OctopusParameters[\"EventSourceName\"]\n$logName = $OctopusParameters[\"EventLogName\"]\n\ntry {\n  $sourceExists = [System.Diagnostics.EventLog]::SourceExists($sourceName)\n  \n  if($sourceExists) {\n\t  Write-Output \"Event source $sourceName already exist.\"\n\n      # Verify the source is registered to the correct log. \".\" is the local machine running the script.  We assume the machine running the script is the same one that should have the log.\n      $registeredLog = [System.Diagnostics.EventLog]::LogNameFromSourceName($SourceName, \".\")\n        \n      Write-Host \"Requested log:    [$logName]\"\n      Write-Host \"Registered log:   [$registeredLog]\"\n        \n      if ($registeredLog -ne $logName) {\n        throw \"Source '$sourceName' is registered to log [$registeredLog], not [$logName]. Source-to-log mappings are fixed and cannot be changed without deleting the source. Please correct the log name parameter or re-register the source.\"\n      }\n        \n      Write-Host \"Source is correctly registered to the requested log.\"\n  } else {\n    $logExists = [System.Diagnostics.EventLog]::Exists($logName)\n    \n    Write-Host \"Source does not exist. Creating source...\"\n    [System.Diagnostics.EventLog]::CreateEventSource($sourceName, $logName)\n    Write-Host \"Source created successfully.\"\n\n    if(-not $logExists)\n    {\n      # Write the initial entry\n      Write-Host \"Writing first message to event log.\" \n      $log = [System.Diagnostics.EventLog]::new($logName)\n      $log.Source = $sourceName\n      $log.WriteEntry(\"Congratulations! Your Event Log is set up!\", [System.Diagnostics.EventLogEntryType]::Information)\n      Write-Host \"All done. Your newly created event log has been set up successfully.\"\n    }    \n  }  \n} catch {\n    Write-Host \"\"\n    Write-Host \"ERROR: $($_.Exception.Message)\"\n    Write-Host \"Errors were encountered. Please review the error above, correct the issue, and try again.\"\n    throw $_.Exception.Message\n} ",
     "Octopus.Action.Script.Syntax": "PowerShell"
   },
   "SensitiveProperties": {},
@@ -29,11 +29,11 @@
       }
     }
   ],
-  "LastModifiedOn": "2017-01-20T08:46:45.849+01:00",
-  "LastModifiedBy": "HumanPrinter",
+  "LastModifiedOn": "2026-12-07T19:46:31.046Z",
+  "LastModifiedBy": "Lee-Lott",
   "$Meta": {
-    "ExportedAt": "2015-06-20T10:04:09.578+00:00",
-    "OctopusVersion": "2.6.5.1010",
+    "ExportedAt": "2026-12-07T19:46:31.046Z",
+    "OctopusVersion": "2026.2.13137",
     "Type": "ActionTemplate"
   },
   "Category": "windows"
