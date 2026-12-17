@@ -1,0 +1,55 @@
+{
+  "Id": "94c9c654-5a89-4544-bf0b-e2890aa543e5",
+  "Name": "Remove Obsolete SSRS Data Sources",
+  "Description": "Remove obsolete SSRS Data Sources on the SSRS server not found in the deployment package.",
+  "ActionType": "Octopus.Script",
+  "Version": 1,
+  "CommunityActionTemplateId": null,
+  "Packages": [],
+  "GitDependencies": [],
+  "Properties": {
+    "Octopus.Action.Script.ScriptSource": "Inline",
+    "Octopus.Action.Script.Syntax": "PowerShell",
+    "Octopus.Action.Script.ScriptBody": "$PackagePath = $OctopusParameters[\"Octopus.Action[$PackageStepName].Output.Package.InstallationDirectoryPath\"]\n \n# Validate input parameters \nif (-not (Test-Path $PackagePath)) {\n\tthrow \"Package path does not exist: $PackagePath\"\n}\n\n# Create proxy to SSRS web service\ntry {\n\t$rs = New-WebServiceProxy -Uri $SsrsUrl -UseDefaultCredential -ErrorAction Stop\n} catch {\n\tthrow \"Failed to create SSRS web service proxy for $SsrsUrl : $($_.Exception.Message)\"\n}\n\n# Get list of .rds files in the package\n$packageRdsFiles = Get-ChildItem -Path $PackagePath -Recurse -Include \"*.rds\" | ForEach-Object { \n\t[System.IO.Path]::GetFileName($_.FullName).ToLower()\n}\n\n# Get list of reports on the SSRS server\ntry {\n\t$serverItems = $rs.ListChildren($ReportFolder, $false)\n} catch {\n\tthrow \"Failed to list items in SSRS folder $ReportFolder : $($_.Exception.Message)\"\n}\n\n# Filter for reports (TypeName = \"Report\")\n$serverRdsFiles = $serverItems | Where-Object { \n\t$_.TypeName -eq \"DataSource\"\n} | ForEach-Object { \n\t([System.IO.Path]::GetFileName($_.Path) + \".rds\").ToLower()\n}\n\n# Find .rds files on the server that are not in the package\n$filesToDelete = $serverRdsFiles | Where-Object { $packageRdsFiles -notcontains $_ }\n\n# Delete obsolete .rds files from the SSRS server\nforeach ($file in $filesToDelete) {\n\t$fileNameWithoutExtension = $file -replace \"\\.rds$\", \"\"\n\t$filePath = \"$ReportFolder/$fileNameWithoutExtension\"\n\tWrite-Host \"Deleting obsolete data source: $filePath\"\n\ttry {\n\t\t$rs.DeleteItem($filePath)\n\t\tWrite-Host \"Successfully deleted $filePath\"\n\t} catch {\n\t\tthrow \"Error deleting $filePath : $($_.Exception.Message)\"\n\t}\n}\n\nWrite-Host \"Completed processing. Deleted $($filesToDelete.Count) obsolete .rds files.\""
+  },
+  "Parameters": [
+    {
+      "Id": "fdce4227-dcfe-4d94-98f1-442953abecd8",
+      "Name": "SsrsUrl",
+      "Label": "",
+      "HelpText": "The complete Url to the SSRS server.\nExample: http://ServerName/ReportServer/ReportService2010.asmx",
+      "DefaultValue": "",
+      "DisplaySettings": {
+        "Octopus.ControlType": "SingleLineText"
+      }
+    },
+    {
+      "Id": "bf3b64c8-b812-4130-b731-edeca7e3a30e",
+      "Name": "ReportFolder",
+      "Label": "Report Folder Path",
+      "HelpText": "Relative Url to the folder in which the reports will be deployed.\nExample: /MyReports/SomeReports",
+      "DefaultValue": "",
+      "DisplaySettings": {
+        "Octopus.ControlType": "SingleLineText"
+      }
+    },
+    {
+      "Id": "ae41391b-5a03-44a7-8a44-2f11eda2cec7",
+      "Name": "PackageStepName",
+      "Label": "SSRS Package Step",
+      "HelpText": "Select the step in this project which downloads the SSRS package.",
+      "DefaultValue": "",
+      "DisplaySettings": {
+        "Octopus.ControlType": "StepName"
+      }
+    }
+  ],
+  "StepPackageId": "Octopus.Script",
+  "$Meta": {
+    "ExportedAt": "2026-12-10T17:36:27.283Z",
+    "OctopusVersion": "2026.2.13137",
+    "Type": "ActionTemplate"
+  },
+  "LastModifiedBy": "Lee-Lott",
+  "Category": "sql"
+}
