@@ -1,0 +1,65 @@
+{
+  "Id": "5b0c1f6e-3d0a-4c55-9a86-7f2f0d9be4c1",
+  "Name": "Automatio - Run a Task",
+  "Description": "Gives a task in plain words to the AI agent [Automatio](https://automatio.ai), waits until it is done and writes the answer to the log. The agent opens web pages in a real browser, does research, and writes and runs code.\n\nExamples: \"Open https://example.com, check that the page shows version #{Octopus.Release.Number}, and answer PASS or FAIL\", or \"Read the release notes at https://example.com/changelog and sum them up in three sentences\".\n\nThe step can fail the deployment when the answer does not contain a text that you expect.\n\nOutput variables for the steps after it: `Answer`, `TaskId` and `CreditsSpent`, for example `#{Octopus.Action[Automatio - Run a Task].Output.Answer}`.\n\nNeeds an Automatio account with credits, and a worker or target with Windows PowerShell 5.1 or PowerShell 7 that can reach `automatio.ai` over HTTPS.",
+  "ActionType": "Octopus.Script",
+  "Version": 1,
+  "CommunityActionTemplateId": null,
+  "Packages": [],
+  "GitDependencies": [],
+  "Properties": {
+    "Octopus.Action.Script.ScriptSource": "Inline",
+    "Octopus.Action.Script.Syntax": "PowerShell",
+    "Octopus.Action.Script.ScriptBody": "$ErrorActionPreference = \"Stop\"\n\n$apiUrl = \"https://automatio.ai/api/v1\"\n$apiKey = $OctopusParameters[\"Automatio.Task.ApiKey\"]\n$goal = $OctopusParameters[\"Automatio.Task.Goal\"]\n$expectedText = $OctopusParameters[\"Automatio.Task.ExpectedText\"]\n$timeoutText = $OctopusParameters[\"Automatio.Task.TimeoutMinutes\"]\n\nif ([string]::IsNullOrWhiteSpace($apiKey)) {\n    throw \"Required parameter 'API key' (Automatio.Task.ApiKey) is not specified.\"\n}\nif ([string]::IsNullOrWhiteSpace($goal)) {\n    throw \"Required parameter 'Task' (Automatio.Task.Goal) is not specified.\"\n}\n$timeoutMinutes = 0\nif (-not [int]::TryParse($timeoutText, [ref]$timeoutMinutes) -or $timeoutMinutes -lt 1) {\n    throw \"Parameter 'Timeout in minutes' (Automatio.Task.TimeoutMinutes) must be a whole number of 1 or more. It is '$timeoutText'.\"\n}\n\n# Windows PowerShell 5.1 does not always offer TLS 1.2 by itself.\n[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12\n# The progress bar of Invoke-WebRequest is written to the log and slows Windows PowerShell down.\n$ProgressPreference = \"SilentlyContinue\"\n\n# Sends one request. The answer is read as UTF-8, because Windows PowerShell 5.1 would guess another encoding.\n# Limits (429), errors of the server (5xx) and a lost connection are tried again, everything else fails at once.\nfunction Invoke-Automatio {\n    param (\n        [string]$Method,\n        [string]$Path,\n        $Body\n    )\n\n    $request = @{\n        Method          = $Method\n        Uri             = \"$apiUrl$Path\"\n        Headers         = @{ Authorization = \"Bearer $apiKey\" }\n        UseBasicParsing = $true\n        TimeoutSec      = 60\n    }\n    if ($null -ne $Body) {\n        $request.ContentType = \"application/json; charset=utf-8\"\n        $request.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Compress))\n    }\n\n    $attempts = 5\n    for ($attempt = 1; $attempt -le $attempts; $attempt++) {\n        try {\n            $response = Invoke-WebRequest @request\n            return [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json\n        }\n        catch {\n            $statusCode = 0\n            if ($null -ne $_.Exception.Response) {\n                $statusCode = [int]$_.Exception.Response.StatusCode\n            }\n            $message = $_.Exception.Message\n            $errorBody = \"\"\n            if ($null -ne $_.ErrorDetails) {\n                $errorBody = $_.ErrorDetails.Message\n            }\n            elseif ($_.Exception.Response -is [Net.HttpWebResponse]) {\n                # Windows PowerShell 5.1 often leaves ErrorDetails empty, the answer is then still in the stream.\n                $stream = $_.Exception.Response.GetResponseStream()\n                if ($stream.CanSeek) { $stream.Position = 0 }\n                $errorBody = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd()\n            }\n            if (-not [string]::IsNullOrWhiteSpace($errorBody)) {\n                try {\n                    $details = $errorBody | ConvertFrom-Json\n                    if ($details.error) { $message = $details.error }\n                }\n                catch {\n                    Write-Verbose \"The error has no JSON body.\"\n                }\n            }\n            $canRetry = $statusCode -eq 0 -or $statusCode -eq 429 -or $statusCode -ge 500\n            if (-not $canRetry -or $attempt -eq $attempts) {\n                throw \"Automatio answered with an error (HTTP $statusCode): $message\"\n            }\n            $wait = 5 * $attempt\n            Write-Verbose \"HTTP $statusCode, $message. Next try in $wait seconds.\"\n            Start-Sleep -Seconds $wait\n        }\n    }\n}\n\n# The same idempotencyKey is sent on every try, so a repeated request never starts a second task.\n$job = Invoke-Automatio -Method \"POST\" -Path \"/agent\" -Body @{\n    goal           = $goal\n    idempotencyKey = \"octopus-$([Guid]::NewGuid())\"\n}\n$jobId = $job.jobId\nif ([string]::IsNullOrWhiteSpace($jobId)) {\n    throw \"Automatio did not return a task ID.\"\n}\nWrite-Host \"Task $jobId is running. Waiting for up to $timeoutMinutes minutes.\"\nSet-OctopusVariable -name \"TaskId\" -value $jobId\n\n$deadline = (Get-Date).AddMinutes($timeoutMinutes)\n$pause = 3\nwhile ($job.status -eq \"running\") {\n    if ((Get-Date) -ge $deadline) {\n        throw \"Task $jobId is not done after $timeoutMinutes minutes. It goes on in Automatio: https://automatio.ai/chat/$jobId\"\n    }\n    Start-Sleep -Seconds $pause\n    $pause = [Math]::Min($pause + 2, 15)\n    $job = Invoke-Automatio -Method \"GET\" -Path \"/agent/$jobId\"\n}\n\n$answer = [string]$job.result\n$credits = [string]$job.creditsSpent\nSet-OctopusVariable -name \"Answer\" -value $answer\nSet-OctopusVariable -name \"CreditsSpent\" -value $credits\n\nif ($job.status -ne \"completed\") {\n    if ($answer) { Write-Host $answer }\n    if ($job.status -eq \"awaiting_input\") {\n        throw \"Task $jobId waits for an answer from you: https://automatio.ai/chat/$jobId\"\n    }\n    throw \"Task $jobId ended with the status '$($job.status)'.\"\n}\n\nWrite-Host \"Task $jobId is done. Credits spent: $credits\"\nWrite-Host $answer\n\nif (-not [string]::IsNullOrWhiteSpace($expectedText)) {\n    if ($answer.IndexOf($expectedText, [StringComparison]::OrdinalIgnoreCase) -lt 0) {\n        throw \"The answer does not contain the expected text '$expectedText'.\"\n    }\n    Write-Host \"The answer contains the expected text '$expectedText'.\"\n}\n"
+  },
+  "Parameters": [
+    {
+      "Id": "0f5a3c0e-6a35-4a0c-9f0f-1f6f2a3f7a01",
+      "Name": "Automatio.Task.ApiKey",
+      "Label": "API key",
+      "HelpText": "An Automatio API key. Create one at https://automatio.ai/integrations?tab=api-keys and tick **Agent runs**.",
+      "DefaultValue": "",
+      "DisplaySettings": {
+        "Octopus.ControlType": "Sensitive"
+      }
+    },
+    {
+      "Id": "0f5a3c0e-6a35-4a0c-9f0f-1f6f2a3f7a02",
+      "Name": "Automatio.Task.Goal",
+      "Label": "Task",
+      "HelpText": "What the agent should do, in plain words. Say what the answer should look like. Octopus variables such as `#{Octopus.Release.Number}` can be used.",
+      "DefaultValue": "",
+      "DisplaySettings": {
+        "Octopus.ControlType": "MultiLineText"
+      }
+    },
+    {
+      "Id": "0f5a3c0e-6a35-4a0c-9f0f-1f6f2a3f7a03",
+      "Name": "Automatio.Task.ExpectedText",
+      "Label": "Expected text",
+      "HelpText": "Optional. The step fails when the answer does not contain this text. Upper and lower case do not matter.",
+      "DefaultValue": "",
+      "DisplaySettings": {
+        "Octopus.ControlType": "SingleLineText"
+      }
+    },
+    {
+      "Id": "0f5a3c0e-6a35-4a0c-9f0f-1f6f2a3f7a04",
+      "Name": "Automatio.Task.TimeoutMinutes",
+      "Label": "Timeout in minutes",
+      "HelpText": "How long to wait for the answer. The step fails after this time, the task itself goes on in Automatio.",
+      "DefaultValue": "30",
+      "DisplaySettings": {
+        "Octopus.ControlType": "SingleLineText"
+      }
+    }
+  ],
+  "StepPackageId": "Octopus.Script",
+  "$Meta": {
+    "ExportedAt": "2026-12-30T10:00:00.000Z",
+    "OctopusVersion": "2027.0.13669",
+    "Type": "ActionTemplate"
+  },
+  "LastModifiedBy": "automatio-co",
+  "Category": "automatio"
+}
