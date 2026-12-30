@@ -170,6 +170,8 @@ function humanize(categoryId) {
       return "Argo";
     case "aspnet":
       return "ASP.NET";
+    case "automatio":
+      return "Automatio";
     case "aws":
       return "AWS";
     case "azure-devops":
